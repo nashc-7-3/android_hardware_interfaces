@@ -22,12 +22,22 @@
 #include <android-base/thread_annotations.h>
 
 #include "DriverStubImpl.h"
+#if __has_include(<PrimaryAlsaRoutes.h>)
+#include "StreamAlsa.h"
+#else
 #include "StreamAlsaMonoPipe.h"
+#endif
 #include "primary/PrimaryMixer.h"
 
 namespace aidl::android::hardware::audio::core {
 
-class StreamPrimary : public StreamAlsaMonoPipe {
+#if __has_include(<PrimaryAlsaRoutes.h>)
+using StreamPrimaryBase = StreamAlsa;
+#else
+using StreamPrimaryBase = StreamAlsaMonoPipe;
+#endif
+
+class StreamPrimary : public StreamPrimaryBase {
   public:
     StreamPrimary(StreamContext* context, const Metadata& metadata);
 

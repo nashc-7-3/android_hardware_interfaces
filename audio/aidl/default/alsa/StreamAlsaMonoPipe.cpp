@@ -164,7 +164,8 @@ void StreamAlsaMonoPipe::inputIoThread(size_t idx) {
             while (bufferFramesWritten < mBufferSizeFrames) {
                 if (!mIoThreadIsRunning) return;
                 ssize_t framesWrittenOrError =
-                        mSinks[idx]->write(&buffer[0], mBufferSizeFrames - bufferFramesWritten);
+                        mSinks[idx]->write(&buffer[bufferFramesWritten * mFrameSizeBytes],
+                                           mBufferSizeFrames - bufferFramesWritten);
                 if (framesWrittenOrError >= 0) {
                     bufferFramesWritten += framesWrittenOrError;
                 } else {
