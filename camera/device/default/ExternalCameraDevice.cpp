@@ -20,6 +20,8 @@
 
 #include "ExternalCameraDevice.h"
 
+#include <cstring>
+
 #include <aidl/android/hardware/camera/common/Status.h>
 #include <convert.h>
 #include <linux/videodev2.h>
@@ -276,6 +278,14 @@ status_t ExternalCameraDevice::initCameraCharacteristics() {
         return DEAD_OBJECT;
     }
 
+    v4l2_capability capability = {};
+    if (TEMP_FAILURE_RETRY(ioctl(fd.get(), VIDIOC_QUERYCAP, &capability)) == 0) {
+        mRmx3085Front = std::strncmp(reinterpret_cast<const char*>(capability.driver), "mtk-camsv",
+                                    sizeof(capability.driver)) == 0 &&
+                        std::strncmp(reinterpret_cast<const char*>(capability.card), "RMX3085 front",
+                                     sizeof(capability.card)) == 0;
+    }
+
     status_t ret;
     ret = initDefaultCharsKeys(&mCameraCharacteristics);
     if (ret != OK) {
@@ -332,6 +342,7 @@ status_t ExternalCameraDevice::initAvailableCapabilities(
                 hasDepth = true;
                 break;
             case V4L2_PIX_FMT_MJPEG:
+            case V4L2_PIX_FMT_SRGGB10P:
                 hasColor = true;
                 break;
             default:
@@ -420,7 +431,7 @@ status_t ExternalCameraDevice::initDefaultCharsKeys(
     const uint8_t opticalStabilizationMode = ANDROID_LENS_OPTICAL_STABILIZATION_MODE_OFF;
     UPDATE(ANDROID_LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION, &opticalStabilizationMode, 1);
 
-    const uint8_t facing = ANDROID_LENS_FACING_EXTERNAL;
+    const uint8_t facing = mRmx3085Front ? ANDROID_LENS_FACING_FRONT : ANDROID_LENS_FACING_EXTERNAL;
     UPDATE(ANDROID_LENS_FACING, &facing, 1);
 
     // android.noiseReduction
@@ -646,6 +657,7 @@ status_t ExternalCameraDevice::initOutputCharsKeys(
                 hasDepth = true;
                 break;
             case V4L2_PIX_FMT_MJPEG:
+            case V4L2_PIX_FMT_SRGGB10P:
                 hasColor = true;
                 break;
             default:
@@ -670,7 +682,9 @@ status_t ExternalCameraDevice::initOutputCharsKeys(
     }
     if (hasColor) {
         status_t ret =
-                initOutputCharsKeysByFormat(metadata, V4L2_PIX_FMT_MJPEG, halFormats,
+                initOutputCharsKeysByFormat(metadata,
+                                            mRmx3085Front ? V4L2_PIX_FMT_SRGGB10P :
+                                                           V4L2_PIX_FMT_MJPEG, halFormats,
                                             ANDROID_SCALER_AVAILABLE_STREAM_CONFIGURATIONS_OUTPUT,
                                             ANDROID_SCALER_AVAILABLE_STREAM_CONFIGURATIONS,
                                             ANDROID_SCALER_AVAILABLE_MIN_FRAME_DURATIONS,
@@ -898,7 +912,8 @@ std::vector<SupportedV4L2Format> ExternalCameraDevice::getCandidateSupportedForm
         }
         auto it =
                 std::find(kSupportedFourCCs.begin(), kSupportedFourCCs.end(), fmtdesc.pixelformat);
-        if (it == kSupportedFourCCs.end()) {
+        if (it == kSupportedFourCCs.end() &&
+            !(mRmx3085Front && fmtdesc.pixelformat == V4L2_PIX_FMT_SRGGB10P)) {
             fmtdesc.index++;
             continue;
         }

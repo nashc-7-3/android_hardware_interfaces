@@ -37,6 +37,7 @@
 #include <linux/videodev2.h>
 #include <sync/sync.h>
 #include <utils/Trace.h>
+#include <algorithm>
 #include <deque>
 
 #define HAVE_JPEG  // required for libyuv.h to export MJPEG decode APIs
@@ -50,6 +51,52 @@ namespace device {
 namespace implementation {
 
 namespace {
+
+// CAMSV stores four RAW10 pixels in five little-endian bytes with 64-byte line padding.
+int readCamsvPixel(const uint8_t* row, size_t x) {
+    const size_t bit = x * 10;
+    const size_t byte = bit / 8;
+    const unsigned int word = row[byte] | (row[byte + 1] << 8);
+    const int sample = (word >> (bit % 8)) & 1023;
+    return std::max(0, sample - 64) * 255 / 959;
+}
+
+int camsvToI420(const uint8_t* data, size_t length, size_t width, size_t height,
+               const android_ycbcr& output) {
+    const size_t stride = ((width * 10 + 7) / 8 + 63) & ~size_t{63};
+    if (width == 0 || height == 0 || (width % 2) || (height % 2) ||
+        height > length / stride) {
+        return -EINVAL;
+    }
+
+    auto* y = static_cast<uint8_t*>(output.y);
+    auto* u = static_cast<uint8_t*>(output.cb);
+    auto* v = static_cast<uint8_t*>(output.cr);
+    const auto luma = [](int r, int g, int b) { return ((66 * r + 129 * g + 25 * b + 128) >> 8) + 16; };
+    for (size_t row = 0; row < height; row += 2) {
+        const uint8_t* top = data + row * stride;
+        const uint8_t* bottom = top + stride;
+        uint8_t* yTop = y + row * output.ystride;
+        uint8_t* yBottom = yTop + output.ystride;
+        uint8_t* chromaU = u + (row / 2) * output.cstride;
+        uint8_t* chromaV = v + (row / 2) * output.cstride;
+        for (size_t x = 0; x < width; x += 2) {
+            const int r = readCamsvPixel(top, x);
+            const int gTop = readCamsvPixel(top, x + 1);
+            const int gBottom = readCamsvPixel(bottom, x);
+            const int b = readCamsvPixel(bottom, x + 1);
+            const int g = (gTop + gBottom + 1) / 2;
+            yTop[x] = luma(r, g, b);
+            yTop[x + 1] = luma(r, gTop, b);
+            yBottom[x] = luma(r, gBottom, b);
+            yBottom[x + 1] = luma(r, g, b);
+            const size_t chroma = (x / 2) * output.chroma_step;
+            chromaU[chroma] = ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
+            chromaV[chroma] = ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128;
+        }
+    }
+    return 0;
+}
 
 // Size of request/result metadata fast message queue. Change to 0 to always use hwbinder buffer.
 static constexpr size_t kMetadataMsgQueueSize = 1 << 18 /* 256kB */;
@@ -1131,7 +1178,7 @@ int ExternalCameraDeviceSession::configureV4l2StreamLocked(const SupportedV4L2Fo
         }
     }
 
-    int fpsRet = setV4l2FpsLocked(fps);
+    int fpsRet = v4l2Fmt.fourcc == V4L2_PIX_FMT_SRGGB10P ? 0 : setV4l2FpsLocked(fps);
     if (fpsRet != 0 && fpsRet != -EINVAL) {
         ALOGE("%s: set fps failed: %s", __FUNCTION__, strerror(fpsRet));
         return fpsRet;
@@ -1604,6 +1651,9 @@ int ExternalCameraDeviceSession::waitForV4L2BufferReturnLocked(std::unique_lock<
 }
 
 bool ExternalCameraDeviceSession::supportOfflineLocked(int32_t streamId) {
+    if (mV4l2StreamingFmt.fourcc == V4L2_PIX_FMT_SRGGB10P) {
+        return false;
+    }
     const Stream& stream = mStreamMap[streamId];
     if (stream.format == PixelFormat::BLOB &&
         static_cast<int32_t>(stream.dataSpace) == static_cast<int32_t>(Dataspace::JFIF)) {
@@ -2778,7 +2828,9 @@ bool ExternalCameraDeviceSession::OutputThread::threadLoop() {
         return false;
     };
 
-    if (req->frameIn->mFourcc != V4L2_PIX_FMT_MJPEG && req->frameIn->mFourcc != V4L2_PIX_FMT_Z16) {
+    const bool camsv = req->frameIn->mFourcc == V4L2_PIX_FMT_SRGGB10P;
+    if (req->frameIn->mFourcc != V4L2_PIX_FMT_MJPEG && req->frameIn->mFourcc != V4L2_PIX_FMT_Z16 &&
+        !camsv) {
         return onDeviceError("%s: do not support V4L2 format %c%c%c%c", __FUNCTION__,
                              req->frameIn->mFourcc & 0xFF, (req->frameIn->mFourcc >> 8) & 0xFF,
                              (req->frameIn->mFourcc >> 16) & 0xFF,
@@ -2826,8 +2878,8 @@ bool ExternalCameraDeviceSession::OutputThread::threadLoop() {
     }
 
     // TODO: in some special case maybe we can decode jpg directly to gralloc output?
-    if (req->frameIn->mFourcc == V4L2_PIX_FMT_MJPEG) {
-        ATRACE_BEGIN("MJPGtoI420");
+    if (req->frameIn->mFourcc == V4L2_PIX_FMT_MJPEG || camsv) {
+        ATRACE_BEGIN("V4L2toI420");
         res = 0;
         if (mCameraMuted) {
             res = libyuv::ConvertToI420(
@@ -2837,6 +2889,16 @@ bool ExternalCameraDeviceSession::OutputThread::threadLoop() {
                     static_cast<uint8_t*>(mYu12FrameLayout.cr), mYu12FrameLayout.cStride, 0, 0,
                     mYu12Frame->mWidth, mYu12Frame->mHeight, mYu12Frame->mWidth,
                     mYu12Frame->mHeight, libyuv::kRotate0, libyuv::FOURCC_RAW);
+        } else if (camsv) {
+            const android_ycbcr layout = {
+                    .y = mYu12FrameLayout.y,
+                    .cb = mYu12FrameLayout.cb,
+                    .cr = mYu12FrameLayout.cr,
+                    .ystride = static_cast<size_t>(mYu12FrameLayout.yStride),
+                    .cstride = static_cast<size_t>(mYu12FrameLayout.cStride),
+                    .chroma_step = 1,
+            };
+            res = camsvToI420(inData, inDataSize, mYu12Frame->mWidth, mYu12Frame->mHeight, layout);
         } else {
             res = libyuv::MJPGToI420(
                     inData, inDataSize, static_cast<uint8_t*>(mYu12FrameLayout.y),
