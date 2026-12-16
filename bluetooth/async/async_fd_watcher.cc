@@ -73,11 +73,17 @@ int AsyncFdWatcher::tryStartThread() {
 
     // Set up the communication channel
     int pipe_fds[2];
-    if (pipe2(pipe_fds, O_NONBLOCK)) return -1;
+    if (pipe2(pipe_fds, O_NONBLOCK | O_CLOEXEC)) {
+        running_ = false;
+        std::lock_guard<std::mutex> guard(internal_mutex_);
+        watched_fds_.clear();
+        return -1;
+    }
 
     notification_listen_fd_ = pipe_fds[0];
     notification_write_fd_ = pipe_fds[1];
 
+    stop_after_callback_ = false;
     thread_ = std::thread([this]() { ThreadRoutine(); });
     if (!thread_.joinable()) return -1;
 
@@ -168,6 +174,7 @@ void AsyncFdWatcher::ThreadRoutine() {
             for (auto& it : watched_fds_) {
                 if (FD_ISSET(it.first, &read_fds)) {
                     it.second(it.first);
+                    if (stop_after_callback_) return;
                 }
             }
         }

@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <functional>
 #include <map>
 #include <mutex>
@@ -36,6 +37,9 @@ class AsyncFdWatcher {
     int ConfigureTimeout(const std::chrono::milliseconds timeout,
                          const TimeoutCallback& on_timeout_callback);
     void StopWatchingFileDescriptors();
+    // Called by a read callback with internal_mutex_ held. The owner still
+    // joins the worker and releases the pipe in StopWatchingFileDescriptors.
+    void StopAfterCallback() { stop_after_callback_ = true; }
 
   private:
     AsyncFdWatcher(const AsyncFdWatcher&) = delete;
@@ -47,6 +51,7 @@ class AsyncFdWatcher {
     void ThreadRoutine();
 
     std::atomic_bool running_{false};
+    bool stop_after_callback_{false};
     std::thread thread_;
     std::mutex internal_mutex_;
     std::mutex timeout_mutex_;
@@ -55,7 +60,7 @@ class AsyncFdWatcher {
     int notification_listen_fd_;
     int notification_write_fd_;
     TimeoutCallback timeout_cb_;
-    std::chrono::milliseconds timeout_ms_;
+    std::chrono::milliseconds timeout_ms_{0};
 };
 
 }  // namespace android::hardware::bluetooth::async

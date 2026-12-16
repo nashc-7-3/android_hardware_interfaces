@@ -118,7 +118,7 @@ void BluetoothHci::reset() {
             },
             [this]() {
                 ALOGI("HCI socket device disconnected while waiting for reset");
-                mFdWatcher.StopWatchingFileDescriptors();
+                mFdWatcher.StopAfterCallback();
             });
     mFdWatcher.WatchFdForNonBlockingReads(mFd, [this](int) { mH4->OnDataReady(); });
 
@@ -154,8 +154,8 @@ void BluetoothHci::initialize(const std::shared_ptr<hal::IBluetoothHciCallbacks>
 
     if (old_state != HalState::READY) {
         ALOGE("initialize: Unexpected State %d", static_cast<int>(old_state));
-        close();
         cb->initializationComplete(Status::ALREADY_INITIALIZED);
+        return;
     }
 
     mCb = cb;
@@ -167,8 +167,13 @@ void BluetoothHci::initialize(const std::shared_ptr<hal::IBluetoothHciCallbacks>
         ALOGI("Unable to open Linux interface, trying default path.");
         mFd = getFdFromDevPath();
         if (mFd < 0) {
-            mState = HalState::READY;
+            {
+                std::lock_guard<std::mutex> guard(mStateMutex);
+                mCb.reset();
+                mState = HalState::READY;
+            }
             cb->initializationComplete(Status::UNABLE_TO_OPEN_INTERFACE);
+            return;
         }
     }
 
@@ -196,16 +201,22 @@ void BluetoothHci::initialize(const std::shared_ptr<hal::IBluetoothHciCallbacks>
             [this](const std::vector<uint8_t>& raw_iso) { mCb->isoDataReceived(raw_iso); },
             [this]() {
                 ALOGI("HCI socket device disconnected");
-                mFdWatcher.StopWatchingFileDescriptors();
+                mFdWatcher.StopAfterCallback();
             });
-    mFdWatcher.WatchFdForNonBlockingReads(mFd, [this](int) { mH4->OnDataReady(); });
+    int watch = mFdWatcher.WatchFdForNonBlockingReads(mFd, [this](int) { mH4->OnDataReady(); });
 
     {
         std::lock_guard<std::mutex> guard(mStateMutex);
         mState = HalState::ONE_CLIENT;
     }
+    if (watch < 0) {
+        ALOGE("Unable to watch HCI interface");
+        close();
+        cb->initializationComplete(Status::UNABLE_TO_OPEN_INTERFACE);
+        return;
+    }
     ALOGI("initialization complete");
-    mCb->initializationComplete(Status::SUCCESS);
+    cb->initializationComplete(Status::SUCCESS);
 }
 
 void BluetoothHci::close() {
@@ -213,8 +224,8 @@ void BluetoothHci::close() {
     {
         std::lock_guard<std::mutex> guard(mStateMutex);
         if (mState != HalState::ONE_CLIENT) {
-            LOG_ALWAYS_FATAL_IF(mState == HalState::INITIALIZING, "mState is INITIALIZING");
-            ALOGI("Already closed");
+            ALOGI("No active Bluetooth client");
+            return;
         }
         mState = HalState::CLOSING;
     }
@@ -231,6 +242,9 @@ void BluetoothHci::close() {
         std::lock_guard<std::mutex> guard(mStateMutex);
         mState = HalState::READY;
         mH4 = nullptr;
+        mFd = -1;
+        mCb.reset();
+        management_.reset();
     }
 }
 

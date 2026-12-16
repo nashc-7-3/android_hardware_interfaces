@@ -25,6 +25,7 @@
 #include <unistd.h>
 
 #include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -129,12 +130,13 @@ int NetBluetoothMgmt::waitHciDev(int hci_interface) {
         // and subsequent [Index Added] events.
         do {
             pollfd = {.fd = fd, .events = POLLIN};
-            ret = poll(&pollfd, 1, 500);
+            ret = poll(&pollfd, 1, 2000);
         } while (ret == -1 && (errno == EINTR || errno == EAGAIN));
 
         // Poll failure, abandon.
-        if (ret == -1) {
-            ALOGE("poll error: %s", strerror(errno));
+        if (ret == -1 || (pollfd.revents & (POLLERR | POLLHUP | POLLNVAL))) {
+            ALOGE("HCI control socket failed (poll=%d, revents=%x)", ret, pollfd.revents);
+            ret = -1;
             break;
         }
 
@@ -143,6 +145,7 @@ int NetBluetoothMgmt::waitHciDev(int hci_interface) {
         if (ret == 0) {
             if (write(fd, &cmd, 6) != 6) {
                 ALOGE("error writing mgmt command: %s", strerror(errno));
+                ret = -1;
                 goto end;
             }
             continue;
@@ -155,15 +158,22 @@ int NetBluetoothMgmt::waitHciDev(int hci_interface) {
 
         // Read the next control event.
         struct mgmt_pkt ev{};
-        ret = read(fd, &ev, sizeof(ev));
-        if (ret < 0) {
-            ALOGE("error reading mgmt event: %s", strerror(errno));
+        ssize_t size = TEMP_FAILURE_RETRY(read(fd, &ev, sizeof(ev)));
+        if (size < static_cast<ssize_t>(offsetof(mgmt_pkt, data))) {
+            ALOGE("Incomplete HCI control event (%zd)", size);
+            ret = -1;
             goto end;
         }
+        if (ev.len > size - offsetof(mgmt_pkt, data)) continue;
 
         if (ev.opcode == MGMT_EV_CMD_COMPLETE) {
             // Received [Read Index List] command response.
             struct mgmt_ev_read_index_list* data = (struct mgmt_ev_read_index_list*)ev.data;
+            if (ev.len < sizeof(*data) || data->opcode != MGMT_OP_READ_INDEX_LIST ||
+                data->status != 0 ||
+                data->num_controllers > (ev.len - sizeof(*data)) / sizeof(uint16_t)) {
+                continue;
+            }
 
             // Prefer the exact hci_interface
             for (int i = 0; i < data->num_controllers; i++) {
@@ -213,8 +223,9 @@ int NetBluetoothMgmt::openRfkill() {
     for (;;) {
         struct rfkill_event event{};
         ssize_t res = read(fd, &event, sizeof(event));
-        if (res < 0) {
-            ALOGE("error reading rfkill events: %s", strerror(errno));
+        if (res != sizeof(event)) {
+            if (res < 0 && errno == EINTR) continue;
+            ALOGW("No Bluetooth rfkill device available yet");
             break;
         }
 
@@ -263,7 +274,7 @@ int NetBluetoothMgmt::openHci(int hci_interface) {
     ALOGI("opening hci interface %d", hci_interface);
 
     // Unblock Bluetooth.
-    rfkill(0);
+    bool unblocked = rfkill(0) == 0;
 
     // Wait for the HCI interface to complete initialization or to come online.
     int hci = waitHciDev(hci_interface);
@@ -271,6 +282,9 @@ int NetBluetoothMgmt::openHci(int hci_interface) {
         ALOGE("hci interface %d not found", hci_interface);
         return -1;
     }
+
+    // WMT can register the controller and its rfkill node after the initial scan.
+    if (!unblocked) rfkill(0);
 
     // Open the raw HCI socket.
     int fd = socket(AF_BLUETOOTH, SOCK_RAW, BTPROTO_HCI);
