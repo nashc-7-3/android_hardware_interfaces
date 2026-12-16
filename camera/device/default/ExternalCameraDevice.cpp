@@ -239,9 +239,10 @@ void ExternalCameraDevice::initSupportedFormatsLocked(int fd) {
     const auto& maxVertSize = verticalFmts[verticalFmts.size() - 1];
 
     // Try to keep the largest possible output size
-    // When they are the same or ambiguous, pick the one support more sizes
+    // When they are the same or ambiguous, prefer HORIZONTAL on ties so landscape
+    // formats (e.g. 1928x1088) can horizontally crop to narrower streams like 640x480.
     if (maxHoriSize.width == maxVertSize.width && maxHoriSize.height == maxVertSize.height) {
-        if (horiSize > vertSize) {
+        if (horiSize >= vertSize) {
             mSupportedFormats = horizontalFmts;
             mCroppingType = HORIZONTAL;
         } else {
@@ -255,7 +256,7 @@ void ExternalCameraDevice::initSupportedFormatsLocked(int fd) {
         mSupportedFormats = verticalFmts;
         mCroppingType = VERTICAL;
     } else {
-        if (horiSize > vertSize) {
+        if (horiSize >= vertSize) {
             mSupportedFormats = horizontalFmts;
             mCroppingType = HORIZONTAL;
         } else {
