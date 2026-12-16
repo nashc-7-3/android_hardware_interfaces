@@ -50,6 +50,10 @@ cc_library {
         "latest_android_hardware_bluetooth_audio_ndk_shared",
     ],
     export_include_dirs: ["include"],
+    header_libs: select(soong_config_variable("aidl_audio", "primary_route_headers"), {
+        any @ headers: [headers],
+        default: [],
+    }),
     srcs: [
         "AidlConversionXsdc.cpp",
         "AudioPolicyConfigXmlConverter.cpp",

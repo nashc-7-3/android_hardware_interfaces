@@ -26,6 +26,9 @@
 #include <error/expected_utils.h>
 
 #include "core-impl/StreamPrimary.h"
+#if __has_include(<PrimaryAlsaRoutes.h>)
+#include <PrimaryAlsaRoutes.h>
+#endif
 
 using aidl::android::hardware::audio::common::SinkMetadata;
 using aidl::android::hardware::audio::common::SourceMetadata;
@@ -85,7 +88,15 @@ StreamPrimary::StreamPrimary(StreamContext* context, const Metadata& metadata)
     if (isStub) {
         return mStubDriver.start();
     }
+#if __has_include(<PrimaryAlsaRoutes.h>)
+    if (auto status = StreamAlsaMonoPipe::start(); status != ::android::OK) {
+        LOG(ERROR) << "PCM open failed (" << status << "), retry on next start";
+        mCurrAlsaDeviceId = kStubDeviceId;
+        return mStubDriver.start();
+    }
+#else
     RETURN_STATUS_IF_ERROR(StreamAlsaMonoPipe::start());
+#endif
     mStartTimeNs = ::android::uptimeNanos();
     mFramesSinceStart = 0;
     mSkipNextTransfer = false;
@@ -121,9 +132,12 @@ StreamPrimary::StreamPrimary(StreamContext* context, const Metadata& metadata)
             const long sleepTimeUs = std::min(totalOffsetUs, bufferDurationUs);
             LOG(VERBOSE) << __func__ << ": sleeping for " << sleepTimeUs << " us";
             usleep(sleepTimeUs);
-        } else {
+        }
+#if !__has_include(<PrimaryAlsaRoutes.h>)
+        else {
             mSkipNextTransfer = true;
         }
+#endif
     } else {
         LOG(VERBOSE) << __func__ << ": asynchronous transfer";
     }
@@ -139,6 +153,11 @@ StreamPrimary::StreamPrimary(StreamContext* context, const Metadata& metadata)
 void StreamPrimary::shutdown() {
     StreamAlsaMonoPipe::shutdown();
     mStubDriver.shutdown();
+#if __has_include(<PrimaryAlsaRoutes.h>)
+    std::lock_guard l(mLock);
+    if (mAlsaDeviceId != kStubDeviceId) primary::disconnectRoute(mIsInput);
+    mAlsaDeviceId = kStubDeviceId;
+#endif
 }
 
 ndk::ScopedAStatus StreamPrimary::setConnectedDevices(const ConnectedDevices& devices) {
@@ -151,7 +170,18 @@ ndk::ScopedAStatus StreamPrimary::setConnectedDevices(const ConnectedDevices& de
     {
         const bool useStubDriver = devices.empty() || useStubStream(mIsInput, devices[0]);
         std::lock_guard l(mLock);
-        mAlsaDeviceId = useStubDriver ? kStubDeviceId : getCardAndDeviceId(devices);
+        auto device = useStubDriver ? kStubDeviceId : getCardAndDeviceId(devices);
+#if __has_include(<PrimaryAlsaRoutes.h>)
+        if (!useStubDriver) {
+            const int pcm = primary::configureRoute(mIsInput, devices[0]);
+            // A missing card must not make AudioFlinger repeatedly restart at boot.
+            device = pcm < 0 ? kStubDeviceId : AlsaDeviceId{0, pcm};
+        }
+        if (device == kStubDeviceId && mAlsaDeviceId != kStubDeviceId) {
+            primary::disconnectRoute(mIsInput);
+        }
+#endif
+        mAlsaDeviceId = device;
     }
     if (!devices.empty()) {
         auto streamDataProcessor = getContext().getStreamDataProcessor().lock();
