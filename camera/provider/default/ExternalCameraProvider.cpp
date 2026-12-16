@@ -79,13 +79,15 @@ ndk::ScopedAStatus ExternalCameraProvider::setCallback(
         return fromStatus(Status::ILLEGAL_ARGUMENT);
     }
 
+    std::unordered_map<std::string, CameraDeviceStatus> statusSnapshot;
     {
         Mutex::Autolock _l(mLock);
         mCallback = in_callback;
+        statusSnapshot = mCameraStatusMap;
     }
 
-    for (const auto& pair : mCameraStatusMap) {
-        mCallback->cameraDeviceStatusChange(pair.first, pair.second);
+    for (const auto& pair : statusSnapshot) {
+        in_callback->cameraDeviceStatusChange(pair.first, pair.second);
     }
     return fromStatus(Status::OK);
 }
@@ -211,10 +213,11 @@ void ExternalCameraProvider::deviceAdded(const char* devName) {
     std::shared_ptr<ExternalCameraDevice> deviceImpl =
             ndk::SharedRefBase::make<ExternalCameraDevice>(devName, mCfg);
     if (deviceImpl == nullptr || deviceImpl->isInitFailed()) {
-        ALOGW("%s: Attempt to init camera device %s failed!", __FUNCTION__, devName);
+        ALOGE("%s: Attempt to init camera device %s failed!", __FUNCTION__, devName);
         return;
     }
     deviceImpl.reset();
+    ALOGI("%s: Registering external camera device %s", __FUNCTION__, devName);
     addExternalCamera(devName);
 }
 
