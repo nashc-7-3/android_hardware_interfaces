@@ -740,11 +740,23 @@ status_t ExternalCameraDevice::initOutputCharsKeysByFormat(
             // Skip 4CCs not meant for the halFormats
             continue;
         }
-        for (const auto& format : halFormats) {
-            streamConfigurations.push_back(format);
-            streamConfigurations.push_back(supportedFormat.width);
-            streamConfigurations.push_back(supportedFormat.height);
-            streamConfigurations.push_back(streamConfigTag);
+
+        std::vector<std::pair<int32_t, int32_t>> sizes;
+        sizes.emplace_back(supportedFormat.width, supportedFormat.height);
+        if (mRmx3085Front && fourcc == V4L2_PIX_FMT_SRGGB10P) {
+            // OutputThread crops/scales the 1928x1088 CAMSV frame to standard <=1920x1080
+            // preview and video sizes so CameraX PreviewConfig finds a valid size.
+            static constexpr std::pair<int32_t, int32_t> kScaledSizes[] = {
+                    {1920, 1080},
+                    {1280, 720},
+                    {640, 480},
+            };
+            for (const auto& sz : kScaledSizes) {
+                if (sz.first <= supportedFormat.width && sz.second <= supportedFormat.height &&
+                    (sz.first != supportedFormat.width || sz.second != supportedFormat.height)) {
+                    sizes.push_back(sz);
+                }
+            }
         }
 
         int64_t minFrameDuration = std::numeric_limits<int64_t>::max();
@@ -757,23 +769,25 @@ status_t ExternalCameraDevice::initOutputCharsKeysByFormat(
             }
         }
 
-        for (const auto& format : halFormats) {
-            minFrameDurations.push_back(format);
-            minFrameDurations.push_back(supportedFormat.width);
-            minFrameDurations.push_back(supportedFormat.height);
-            minFrameDurations.push_back(minFrameDuration);
-        }
+        for (const auto& sz : sizes) {
+            for (const auto& format : halFormats) {
+                streamConfigurations.push_back(format);
+                streamConfigurations.push_back(sz.first);
+                streamConfigurations.push_back(sz.second);
+                streamConfigurations.push_back(streamConfigTag);
 
-        // The stall duration is 0 for non-jpeg formats. For JPEG format, stall
-        // duration can be 0 if JPEG is small. Here we choose 1 sec for JPEG.
-        // TODO: b/72261675. Maybe set this dynamically
-        for (const auto& format : halFormats) {
-            const int64_t NS_TO_SECOND = 1E9;
-            int64_t stall_duration = (format == HAL_PIXEL_FORMAT_BLOB) ? NS_TO_SECOND : 0;
-            stallDurations.push_back(format);
-            stallDurations.push_back(supportedFormat.width);
-            stallDurations.push_back(supportedFormat.height);
-            stallDurations.push_back(stall_duration);
+                minFrameDurations.push_back(format);
+                minFrameDurations.push_back(sz.first);
+                minFrameDurations.push_back(sz.second);
+                minFrameDurations.push_back(minFrameDuration);
+
+                const int64_t NS_TO_SECOND = 1E9;
+                int64_t stall_duration = (format == HAL_PIXEL_FORMAT_BLOB) ? NS_TO_SECOND : 0;
+                stallDurations.push_back(format);
+                stallDurations.push_back(sz.first);
+                stallDurations.push_back(sz.second);
+                stallDurations.push_back(stall_duration);
+            }
         }
     }
 

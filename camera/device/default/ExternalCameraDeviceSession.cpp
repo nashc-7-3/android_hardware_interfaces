@@ -1432,7 +1432,10 @@ bool ExternalCameraDeviceSession::isSupported(
     // ignoring v4l2Fmt.fourcc for now. Might need more subtle check if we support more v4l format
     // in the futrue.
     for (const auto& v4l2Fmt : supportedFormats) {
-        if (width == v4l2Fmt.width && height == v4l2Fmt.height) {
+        if ((width == v4l2Fmt.width && height == v4l2Fmt.height) ||
+            (v4l2Fmt.fourcc == V4L2_PIX_FMT_SRGGB10P && width > 0 && height > 0 &&
+             (width % 2) == 0 && (height % 2) == 0 &&
+             width <= v4l2Fmt.width && height <= v4l2Fmt.height)) {
             return true;
         }
     }
