@@ -1178,7 +1178,12 @@ int ExternalCameraDeviceSession::configureV4l2StreamLocked(const SupportedV4L2Fo
         }
     }
 
-    int fpsRet = v4l2Fmt.fourcc == V4L2_PIX_FMT_SRGGB10P ? 0 : setV4l2FpsLocked(fps);
+    int fpsRet = 0;
+    if (v4l2Fmt.fourcc == V4L2_PIX_FMT_SRGGB10P) {
+        mV4l2StreamingFps = fps;
+    } else {
+        fpsRet = setV4l2FpsLocked(fps);
+    }
     if (fpsRet != 0 && fpsRet != -EINVAL) {
         ALOGE("%s: set fps failed: %s", __FUNCTION__, strerror(fpsRet));
         return fpsRet;
