@@ -21,6 +21,9 @@
 #include <Utils.h>
 
 #include "core-impl/Telephony.h"
+#if __has_include(<PrimaryAlsaRoutes.h>)
+#include <PrimaryAlsaRoutes.h>
+#endif
 
 using aidl::android::hardware::audio::common::isValidAudioMode;
 using aidl::android::media::audio::common::AudioMode;
@@ -33,6 +36,9 @@ Telephony::Telephony() {
     mTelecomConfig.voiceVolume = Float{TelecomConfig::VOICE_VOLUME_MAX};
     mTelecomConfig.ttyMode = TelecomConfig::TtyMode::OFF;
     mTelecomConfig.isHacEnabled = Boolean{false};
+#if __has_include(<PrimaryAlsaRoutes.h>)
+    primary::ensureSpeechStarted();
+#endif
 }
 
 ndk::ScopedAStatus Telephony::getSupportedAudioModes(std::vector<AudioMode>* _aidl_return) {
@@ -49,6 +55,9 @@ ndk::ScopedAStatus Telephony::switchAudioMode(AudioMode in_mode) {
     if (std::find(mSupportedAudioModes.begin(), mSupportedAudioModes.end(), in_mode) !=
         mSupportedAudioModes.end()) {
         LOG(DEBUG) << __func__ << ": " << toString(in_mode);
+#if __has_include(<PrimaryAlsaRoutes.h>)
+        primary::setAudioMode(in_mode);
+#endif
         return ndk::ScopedAStatus::ok();
     }
     LOG(ERROR) << __func__ << ": unsupported mode " << toString(in_mode);
@@ -66,6 +75,9 @@ ndk::ScopedAStatus Telephony::setTelecomConfig(const TelecomConfig& in_config,
     }
     if (in_config.voiceVolume.has_value()) {
         mTelecomConfig.voiceVolume = in_config.voiceVolume;
+#if __has_include(<PrimaryAlsaRoutes.h>)
+        primary::setVoiceVolume(in_config.voiceVolume.value().value);
+#endif
     }
     if (in_config.ttyMode != TelecomConfig::TtyMode::UNSPECIFIED) {
         mTelecomConfig.ttyMode = in_config.ttyMode;

@@ -33,6 +33,9 @@
 #include "core-impl/ModuleUsb.h"
 #include "core-impl/SoundDose.h"
 #include "core-impl/utils.h"
+#if __has_include(<PrimaryAlsaRoutes.h>)
+#include <PrimaryAlsaRoutes.h>
+#endif
 
 using aidl::android::hardware::audio::common::frameCountFromDurationMs;
 using aidl::android::hardware::audio::common::getFrameSizeInBytes;
@@ -1563,6 +1566,9 @@ ndk::ScopedAStatus Module::getMicMute(bool* _aidl_return) {
 ndk::ScopedAStatus Module::setMicMute(bool in_mute) {
     LOG(DEBUG) << __func__ << ": " << mType << ": " << in_mute;
     mMicMute = in_mute;
+#if __has_include(<PrimaryAlsaRoutes.h>)
+    primary::setMicMute(in_mute);
+#endif
     return ndk::ScopedAStatus::ok();
 }
 
