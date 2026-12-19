@@ -129,6 +129,10 @@ class ExternalCameraDevice : public BnCameraDevice {
     std::string mCameraId;
     std::string mDevicePath;
     bool mRmx3085Front = false;
+    bool mRmx3085Back = false;
+    bool mTorchAvailable = false;
+    bool mTorchOn = false;
+    bool setTorchLeds(bool on);
     const ExternalCameraConfig& mCfg;
     std::vector<SupportedV4L2Format> mSupportedFormats;
     CroppingType mCroppingType;

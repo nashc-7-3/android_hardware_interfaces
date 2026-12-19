@@ -62,7 +62,7 @@ int readCamsvPixel(const uint8_t* row, size_t x) {
 }
 
 int camsvToI420(const uint8_t* data, size_t length, size_t width, size_t height,
-               const android_ycbcr& output) {
+                const android_ycbcr& output, bool swapRb) {
     const size_t stride = ((width * 10 + 7) / 8 + 63) & ~size_t{63};
     if (width == 0 || height == 0 || (width % 2) || (height % 2) ||
         height > length / stride) {
@@ -81,10 +81,12 @@ int camsvToI420(const uint8_t* data, size_t length, size_t width, size_t height,
         uint8_t* chromaU = u + (row / 2) * output.cstride;
         uint8_t* chromaV = v + (row / 2) * output.cstride;
         for (size_t x = 0; x < width; x += 2) {
-            const int r = readCamsvPixel(top, x);
+            const int p00 = readCamsvPixel(top, x);
             const int gTop = readCamsvPixel(top, x + 1);
             const int gBottom = readCamsvPixel(bottom, x);
-            const int b = readCamsvPixel(bottom, x + 1);
+            const int p11 = readCamsvPixel(bottom, x + 1);
+            const int r = swapRb ? p11 : p00;
+            const int b = swapRb ? p00 : p11;
             const int g = (gTop + gBottom + 1) / 2;
             yTop[x] = luma(r, g, b);
             yTop[x + 1] = luma(r, gTop, b);
@@ -2906,7 +2908,9 @@ bool ExternalCameraDeviceSession::OutputThread::threadLoop() {
                     .cstride = static_cast<size_t>(mYu12FrameLayout.cStride),
                     .chroma_step = 1,
             };
-            res = camsvToI420(inData, inDataSize, mYu12Frame->mWidth, mYu12Frame->mHeight, layout);
+            const bool swapRb = (mExifMake == "RMX3085 back");
+            res = camsvToI420(inData, inDataSize, mYu12Frame->mWidth, mYu12Frame->mHeight, layout,
+                              swapRb);
         } else {
             res = libyuv::MJPGToI420(
                     inData, inDataSize, static_cast<uint8_t*>(mYu12FrameLayout.y),

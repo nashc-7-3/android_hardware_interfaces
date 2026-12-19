@@ -21,6 +21,8 @@
 #include "ExternalCameraDevice.h"
 
 #include <cstring>
+#include <fcntl.h>
+#include <unistd.h>
 
 #include <aidl/android/hardware/camera/common/Status.h>
 #include <convert.h>
@@ -48,6 +50,23 @@ constexpr int MAX_RETRY = 5;                  // Allow retry v4l2 open failures 
 constexpr int OPEN_RETRY_SLEEP_US = 100'000;  // 100ms * MAX_RETRY = 0.5 seconds
 
 const std::regex kDevicePathRE("/dev/video([0-9]+)");
+
+constexpr const char* kTorchLedCandidates[] = {
+        "/sys/class/leds/white:flash-1",
+        "/sys/class/leds/white:flash-2",
+        "/sys/class/leds/white:torch-1",
+        "/sys/class/leds/torch-light0",
+};
+
+bool hasTorchLeds() {
+    for (const char* base : kTorchLedCandidates) {
+        std::string bPath = std::string(base) + "/brightness";
+        if (access(bPath.c_str(), F_OK) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
 }  // namespace
 
 std::string ExternalCameraDevice::kDeviceVersion = "1.1";
@@ -171,8 +190,37 @@ ndk::ScopedAStatus ExternalCameraDevice::openInjectionSession(
     return fromStatus(Status::OPERATION_NOT_SUPPORTED);
 }
 
-ndk::ScopedAStatus ExternalCameraDevice::setTorchMode(bool) {
-    return fromStatus(Status::OPERATION_NOT_SUPPORTED);
+bool ExternalCameraDevice::setTorchLeds(bool on) {
+    bool wroteAny = false;
+    const char* val = on ? "1" : "0";
+    for (const char* base : kTorchLedCandidates) {
+        std::string bPath = std::string(base) + "/brightness";
+        int fd = TEMP_FAILURE_RETRY(::open(bPath.c_str(), O_WRONLY | O_CLOEXEC));
+        if (fd < 0) {
+            continue;
+        }
+        ssize_t n = TEMP_FAILURE_RETRY(::write(fd, val, 1));
+        ::close(fd);
+        if (n == 1) {
+            wroteAny = true;
+        } else {
+            ALOGE("%s: failed writing %s to %s: %s", __FUNCTION__, val, bPath.c_str(),
+                  strerror(errno));
+        }
+    }
+    return wroteAny;
+}
+
+ndk::ScopedAStatus ExternalCameraDevice::setTorchMode(bool on) {
+    Mutex::Autolock _l(mLock);
+    if (!mRmx3085Back || !mTorchAvailable) {
+        return fromStatus(Status::OPERATION_NOT_SUPPORTED);
+    }
+    if (!setTorchLeds(on)) {
+        return fromStatus(Status::INTERNAL_ERROR);
+    }
+    mTorchOn = on;
+    return fromStatus(Status::OK);
 }
 
 ndk::ScopedAStatus ExternalCameraDevice::turnOnTorchWithStrengthLevel(int32_t) {
@@ -281,10 +329,13 @@ status_t ExternalCameraDevice::initCameraCharacteristics() {
 
     v4l2_capability capability = {};
     if (TEMP_FAILURE_RETRY(ioctl(fd.get(), VIDIOC_QUERYCAP, &capability)) == 0) {
-        mRmx3085Front = std::strncmp(reinterpret_cast<const char*>(capability.driver), "mtk-camsv",
-                                    sizeof(capability.driver)) == 0 &&
-                        std::strncmp(reinterpret_cast<const char*>(capability.card), "RMX3085 front",
-                                     sizeof(capability.card)) == 0;
+        const bool isCamsv = std::strncmp(reinterpret_cast<const char*>(capability.driver),
+                                          "mtk-camsv", sizeof(capability.driver)) == 0;
+        mRmx3085Front = isCamsv && std::strncmp(reinterpret_cast<const char*>(capability.card),
+                                                "RMX3085 front", sizeof(capability.card)) == 0;
+        mRmx3085Back = isCamsv && std::strncmp(reinterpret_cast<const char*>(capability.card),
+                                               "RMX3085 back", sizeof(capability.card)) == 0;
+        mTorchAvailable = mRmx3085Back && hasTorchLeds();
     }
 
     status_t ret;
@@ -404,7 +455,8 @@ status_t ExternalCameraDevice::initDefaultCharsKeys(
     UPDATE(ANDROID_EDGE_AVAILABLE_EDGE_MODES, &edgeMode, 1);
 
     // android.flash
-    const uint8_t flashInfo = ANDROID_FLASH_INFO_AVAILABLE_FALSE;
+    const uint8_t flashInfo = (mRmx3085Back && mTorchAvailable) ? ANDROID_FLASH_INFO_AVAILABLE_TRUE
+                                                               : ANDROID_FLASH_INFO_AVAILABLE_FALSE;
     UPDATE(ANDROID_FLASH_INFO_AVAILABLE, &flashInfo, 1);
 
     // android.hotPixel
@@ -432,7 +484,9 @@ status_t ExternalCameraDevice::initDefaultCharsKeys(
     const uint8_t opticalStabilizationMode = ANDROID_LENS_OPTICAL_STABILIZATION_MODE_OFF;
     UPDATE(ANDROID_LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION, &opticalStabilizationMode, 1);
 
-    const uint8_t facing = mRmx3085Front ? ANDROID_LENS_FACING_FRONT : ANDROID_LENS_FACING_EXTERNAL;
+    const uint8_t facing = mRmx3085Front  ? ANDROID_LENS_FACING_FRONT
+                           : mRmx3085Back ? ANDROID_LENS_FACING_BACK
+                                          : ANDROID_LENS_FACING_EXTERNAL;
     UPDATE(ANDROID_LENS_FACING, &facing, 1);
 
     // android.noiseReduction
@@ -485,7 +539,7 @@ status_t ExternalCameraDevice::initDefaultCharsKeys(
     // natural display orientation. For devices with natural landscape display (ex: tablet/TV), the
     // orientation should be 0. For devices with natural portrait display (phone), the orientation
     // should be 270.
-    const int32_t orientation = mCfg.orientation;
+    const int32_t orientation = mRmx3085Back ? 90 : mRmx3085Front ? 270 : mCfg.orientation;
     UPDATE(ANDROID_SENSOR_ORIENTATION, &orientation, 1);
 
     // android.shading
@@ -682,10 +736,11 @@ status_t ExternalCameraDevice::initOutputCharsKeys(
         }
     }
     if (hasColor) {
+        const bool isRmx3085Camsv = mRmx3085Front || mRmx3085Back;
         status_t ret =
                 initOutputCharsKeysByFormat(metadata,
-                                            mRmx3085Front ? V4L2_PIX_FMT_SRGGB10P :
-                                                           V4L2_PIX_FMT_MJPEG, halFormats,
+                                            isRmx3085Camsv ? V4L2_PIX_FMT_SRGGB10P :
+                                                             V4L2_PIX_FMT_MJPEG, halFormats,
                                             ANDROID_SCALER_AVAILABLE_STREAM_CONFIGURATIONS_OUTPUT,
                                             ANDROID_SCALER_AVAILABLE_STREAM_CONFIGURATIONS,
                                             ANDROID_SCALER_AVAILABLE_MIN_FRAME_DURATIONS,
@@ -744,18 +799,33 @@ status_t ExternalCameraDevice::initOutputCharsKeysByFormat(
 
         std::vector<std::pair<int32_t, int32_t>> sizes;
         sizes.emplace_back(supportedFormat.width, supportedFormat.height);
-        if (mRmx3085Front && fourcc == V4L2_PIX_FMT_SRGGB10P) {
-            // OutputThread crops/scales the 1928x1088 CAMSV frame to standard <=1920x1080
-            // preview and video sizes so CameraX PreviewConfig finds a valid size.
-            static constexpr std::pair<int32_t, int32_t> kScaledSizes[] = {
+        if ((mRmx3085Front || mRmx3085Back) && fourcc == V4L2_PIX_FMT_SRGGB10P) {
+            // OutputThread crops/scales CAMSV frames to standard preview and video sizes
+            // so CameraX PreviewConfig finds a valid size.
+            static constexpr std::pair<int32_t, int32_t> kFrontScaledSizes[] = {
                     {1920, 1080},
                     {1280, 720},
                     {640, 480},
             };
-            for (const auto& sz : kScaledSizes) {
-                if (sz.first <= supportedFormat.width && sz.second <= supportedFormat.height &&
-                    (sz.first != supportedFormat.width || sz.second != supportedFormat.height)) {
-                    sizes.push_back(sz);
+            static constexpr std::pair<int32_t, int32_t> kBackScaledSizes[] = {
+                    {1600, 1200},
+                    {1280, 960},
+                    {1280, 720},
+                    {640, 480},
+            };
+            if (mRmx3085Back) {
+                for (const auto& sz : kBackScaledSizes) {
+                    if (sz.first <= supportedFormat.width && sz.second <= supportedFormat.height &&
+                        (sz.first != supportedFormat.width || sz.second != supportedFormat.height)) {
+                        sizes.push_back(sz);
+                    }
+                }
+            } else {
+                for (const auto& sz : kFrontScaledSizes) {
+                    if (sz.first <= supportedFormat.width && sz.second <= supportedFormat.height &&
+                        (sz.first != supportedFormat.width || sz.second != supportedFormat.height)) {
+                        sizes.push_back(sz);
+                    }
                 }
             }
         }
@@ -928,7 +998,7 @@ std::vector<SupportedV4L2Format> ExternalCameraDevice::getCandidateSupportedForm
         auto it =
                 std::find(kSupportedFourCCs.begin(), kSupportedFourCCs.end(), fmtdesc.pixelformat);
         if (it == kSupportedFourCCs.end() &&
-            !(mRmx3085Front && fmtdesc.pixelformat == V4L2_PIX_FMT_SRGGB10P)) {
+            !((mRmx3085Front || mRmx3085Back) && fmtdesc.pixelformat == V4L2_PIX_FMT_SRGGB10P)) {
             fmtdesc.index++;
             continue;
         }
