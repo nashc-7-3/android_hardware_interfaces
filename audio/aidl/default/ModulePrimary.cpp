@@ -28,6 +28,9 @@
 #include "core-impl/StreamStub.h"
 #include "core-impl/Telephony.h"
 
+#include <aidl/android/media/audio/common/AudioDeviceDescription.h>
+#include <aidl/android/media/audio/common/AudioDeviceType.h>
+
 using aidl::android::hardware::audio::common::areAllBitPositionFlagsSet;
 using aidl::android::hardware::audio::common::hasMmapFlag;
 using aidl::android::hardware::audio::common::SinkMetadata;
@@ -147,6 +150,23 @@ ndk::ScopedAStatus ModulePrimary::createMmapBuffer(const AudioPortConfig& portCo
     desc->flags = 1 << MmapBufferDescriptor::FLAG_INDEX_APPLICATION_SHAREABLE;
     LOG(DEBUG) << __func__ << ": " << desc->toString();
     return ndk::ScopedAStatus::ok();
+}
+
+ndk::ScopedAStatus ModulePrimary::populateConnectedDevicePort(AudioPort* audioPort,
+                                                              int32_t nextPortId) {
+    if (audioPort->ext.getTag() == AudioPortExt::device) {
+        const auto& type = audioPort->ext.get<AudioPortExt::device>().device.type;
+        if (type.connection ==
+                    ::aidl::android::media::audio::common::AudioDeviceDescription::
+                            CONNECTION_ANALOG &&
+            (type.type == ::aidl::android::media::audio::common::AudioDeviceType::OUT_HEADSET ||
+             type.type == ::aidl::android::media::audio::common::AudioDeviceType::OUT_HEADPHONE ||
+             type.type == ::aidl::android::media::audio::common::AudioDeviceType::IN_HEADSET)) {
+            LOG(DEBUG) << __func__ << ": accepting analog wired device " << audioPort->toString();
+            return ndk::ScopedAStatus::ok();
+        }
+    }
+    return Module::populateConnectedDevicePort(audioPort, nextPortId);
 }
 
 int32_t ModulePrimary::getNominalLatencyMs(const AudioPortConfig& portConfig) {
